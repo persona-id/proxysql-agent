@@ -57,6 +57,21 @@ type ProxySQL struct {
 	podWg             sync.WaitGroup // tracks in-flight podAdded goroutines for clean shutdown
 }
 
+// NewWithDB constructs a ProxySQL instance backed by an existing database connection.
+func NewWithDB(conn *sql.DB, settings *configuration.Config) *ProxySQL {
+	return &ProxySQL{
+		clientset:     nil,
+		conn:          conn,
+		settings:      settings,
+		shutdownOnce:  sync.Once{},
+		shutdownPhase: PhaseRunning,
+		shutdownMu:    sync.RWMutex{},
+		httpServers:   nil,
+		retryDelay:    podAddedRetryDelay,
+		podWg:         sync.WaitGroup{},
+	}
+}
+
 func (p *ProxySQL) New(configs *configuration.Config) (*ProxySQL, error) {
 	settings := configs
 	address := settings.ProxySQL.Address
@@ -82,21 +97,6 @@ func (p *ProxySQL) New(configs *configuration.Config) (*ProxySQL, error) {
 	clearShutdownDrainFile(settings.Shutdown.DrainingFile)
 
 	return NewWithDB(conn, settings), nil
-}
-
-// NewWithDB constructs a ProxySQL instance backed by an existing database connection.
-func NewWithDB(conn *sql.DB, settings *configuration.Config) *ProxySQL {
-	return &ProxySQL{
-		clientset:     nil,
-		conn:          conn,
-		settings:      settings,
-		shutdownOnce:  sync.Once{},
-		shutdownPhase: PhaseRunning,
-		shutdownMu:    sync.RWMutex{},
-		httpServers:   nil,
-		retryDelay:    podAddedRetryDelay,
-		podWg:         sync.WaitGroup{},
-	}
 }
 
 // connectRetryInterval is the delay between attempts at the initial admin connection.
@@ -189,41 +189,6 @@ func (p *ProxySQL) RunReadinessProbes(ctx context.Context) (ProbeResult, error) 
 	return p.runProbes(ctx, p.shouldCheckSatelliteAuth())
 }
 
-func (p *ProxySQL) runProbes(ctx context.Context, checkAuth bool) (ProbeResult, error) {
-	total, online, shunned, err := p.probeBackends(ctx)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("failed to probe backends: %w", err)
-	}
-
-	clients, err := p.ProbeClients(ctx)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("failed to probe clients: %w", err)
-	}
-
-	results := ProbeResult{
-		Clients:  clients,
-		Draining: p.probeDraining(),
-		Probe:    "",
-		Status:   "",
-		Message:  "",
-		Backends: &struct {
-			Online  int `json:"online,omitempty"`
-			Shunned int `json:"shunned,omitempty"`
-			Total   int `json:"total,omitempty"`
-		}{
-			Online:  online,
-			Shunned: shunned,
-			Total:   total,
-		},
-	}
-
-	if checkAuth {
-		results.Auth = p.probeSatelliteAuth(ctx)
-	}
-
-	return processResults(results), nil
-}
-
 // Process the ProbeResult and set values for use in the json message the API returns.
 func processResults(results ProbeResult) ProbeResult {
 	switch {
@@ -301,6 +266,41 @@ func (p *ProxySQL) SetHTTPServers(servers ...*http.Server) {
 	defer p.shutdownMu.Unlock()
 
 	p.httpServers = servers
+}
+
+func (p *ProxySQL) runProbes(ctx context.Context, checkAuth bool) (ProbeResult, error) {
+	total, online, shunned, err := p.probeBackends(ctx)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("failed to probe backends: %w", err)
+	}
+
+	clients, err := p.ProbeClients(ctx)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("failed to probe clients: %w", err)
+	}
+
+	results := ProbeResult{
+		Clients:  clients,
+		Draining: p.probeDraining(),
+		Probe:    "",
+		Status:   "",
+		Message:  "",
+		Backends: &struct {
+			Online  int `json:"online,omitempty"`
+			Shunned int `json:"shunned,omitempty"`
+			Total   int `json:"total,omitempty"`
+		}{
+			Online:  online,
+			Shunned: shunned,
+			Total:   total,
+		},
+	}
+
+	if checkAuth {
+		results.Auth = p.probeSatelliteAuth(ctx)
+	}
+
+	return processResults(results), nil
 }
 
 // shutdownHTTPServer gracefully stops the HTTP servers, if any are set.
