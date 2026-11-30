@@ -509,6 +509,77 @@ func (p *ProxySQL) pauseProxySQL(ctx context.Context) {
 	slog.Info("ProxySQL pause completed")
 }
 
+const (
+	authReasonNoActiveFrontendUsers   = "no_active_frontend_users"
+	authReasonAdminQueryFailed        = "admin_query_failed"
+	authReasonAdminConnectionUnavail  = "admin_connection_unavailable"
+	satelliteActiveFrontendUsersQuery = "SELECT COUNT(*) FROM runtime_mysql_users WHERE active = 1 AND frontend = 1"
+)
+
+// shouldCheckSatelliteAuth reports whether /healthz/ready should verify that
+// runtime_mysql_users has at least one active frontend user. Only satellites
+// enforce this check; core pods and satellites with satellite.readiness_auth_check
+// disabled skip the query entirely.
+func (p *ProxySQL) shouldCheckSatelliteAuth() bool {
+	return p.settings != nil &&
+		p.settings.RunMode == "satellite" &&
+		p.settings.Satellite.ReadinessAuthCheck
+}
+
+// probeSatelliteAuth verifies that ProxySQL has at least one active frontend
+// user loaded in runtime_mysql_users.
+//
+// We intentionally do not gate on runtime_checksums_values.version <= 1: when
+// cluster_mysql_users_save_to_disk is enabled and the proxysql container
+// restarts with a persisted proxysql.db, ProxySQL loads the saved users at
+// version 1 with a non-zero checksum that already matches core. Because there
+// is no checksum diff, cluster sync does not run and version stays 1
+// indefinitely even though the satellite has valid runtime users. The zero
+// checksum sentinel (0x0000000000000000) and empty checksum only occur when
+// mysql_users is empty or inactive, which this count check already catches
+// while also excluding inactive and backend-only rows.
+//
+// Limitations: this probe checks only that at least one active frontend user
+// exists locally; it does not verify specific application credentials or detect
+// every stale non-empty user set.
+func (p *ProxySQL) probeSatelliteAuth(ctx context.Context) *AuthProbeResult {
+	if p.conn == nil {
+		slog.Error("failed to probe satellite auth readiness: admin connection is nil")
+
+		return &AuthProbeResult{
+			Ready:               false,
+			ActiveFrontendUsers: 0,
+			Reason:              authReasonAdminConnectionUnavail,
+		}
+	}
+
+	var activeFrontendUsers int
+
+	err := p.conn.QueryRowContext(ctx, satelliteActiveFrontendUsersQuery).Scan(&activeFrontendUsers)
+	if err != nil {
+		slog.Error("failed to probe satellite auth readiness", slog.Any("error", err))
+
+		return &AuthProbeResult{
+			Ready:               false,
+			ActiveFrontendUsers: 0,
+			Reason:              authReasonAdminQueryFailed,
+		}
+	}
+
+	if activeFrontendUsers <= 0 {
+		return &AuthProbeResult{
+			Ready:               false,
+			ActiveFrontendUsers: 0,
+			Reason:              authReasonNoActiveFrontendUsers,
+		}
+	}
+
+	return &AuthProbeResult{
+		Ready:               true,
+		ActiveFrontendUsers: activeFrontendUsers,
+	}
+}
+
 // pauseDelay returns how long to keep accepting new client connections after readiness
 // turns 503 and before PROXYSQL PAUSE. Only satellites honour shutdown.pause_delay; cores
 // share gracefulShutdown and keep pausing immediately.

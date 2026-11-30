@@ -54,8 +54,8 @@ On boot, the agent will connect to the ProxySQL admin interface on `127.0.0.1:60
 The agent exposes the health endpoints on all interfaces (default port 8080), because kubelet probes come from the node:
 
 - **`/healthz/started`** - Startup probe (simple ping to ProxySQL admin interface)
-- **`/healthz/ready`** - Readiness probe (comprehensive health checks, returns 503 when draining)
-- **`/healthz/live`** - Liveness probe (health checks, remains healthy during graceful shutdown)
+- **`/healthz/ready`** - Readiness probe (returns 503 when draining; on satellites with `satellite.readiness_auth_check` enabled, also requires at least one active frontend user in `runtime_mysql_users` and fails closed on admin query errors)
+- **`/healthz/live`** - Liveness probe (health checks, remains healthy during graceful shutdown and does not run the satellite auth readiness check)
 
 The graceful shutdown endpoint, `GET`/`POST /shutdown`, is served by a separate listener bound to `api.shutdown_address` (default `127.0.0.1:8081`). The agent refuses to start if that address is not loopback, so only containers in the same pod can drain ProxySQL. Call it from an `exec` preStop hook in the ProxySQL container, which shares the pod's network namespace, for example:
 

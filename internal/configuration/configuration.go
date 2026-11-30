@@ -54,7 +54,8 @@ type Config struct {
 	} `mapstructure:"core"`
 	Interfaces []string `mapstructure:"interfaces"`
 	Satellite  struct {
-		Interval int `mapstructure:"interval"`
+		Interval           int  `mapstructure:"interval"`
+		ReadinessAuthCheck bool `mapstructure:"readiness_auth_check"`
 	} `mapstructure:"satellite"`
 	StartDelay int `mapstructure:"start_delay"`
 	API        struct {
@@ -186,6 +187,7 @@ func setupDefaults() {
 	viper.GetViper().SetDefault("core.podselector.component", "core")
 
 	viper.GetViper().SetDefault("satellite.interval", 10) //nolint:mnd
+	viper.GetViper().SetDefault("satellite.readiness_auth_check", true)
 
 	viper.GetViper().SetDefault("api.port", 8080) //nolint:mnd
 	viper.GetViper().SetDefault("api.shutdown_address", "127.0.0.1:8081")
@@ -219,6 +221,7 @@ func setupFlags() error {
 	pflag.String("core.podselector.component", "core", "component to use in the k8s pod selector label")
 
 	pflag.Int("satellite.interval", 10, "seconds to sleep in the satellite clustering loop") //nolint:mnd
+	pflag.Bool("satellite.readiness_auth_check", true, "satellite only: require at least one active frontend user in runtime_mysql_users for /healthz/ready")
 
 	pflag.Int("api.port", 8080, "port for the HTTP API server") //nolint:mnd
 	pflag.String("api.shutdown_address", "127.0.0.1:8081", "loopback host:port for the /shutdown endpoint")
@@ -398,6 +401,7 @@ func logDebugInfo(settings *Config) {
 			slog.String("proxysql.password", "[REDACTED]"),
 			slog.Int("proxysql.connect_timeout", settings.ProxySQL.ConnectTimeout),
 			slog.Int("satellite.interval", settings.Satellite.Interval),
+			slog.Bool("satellite.readiness_auth_check", settings.Satellite.ReadinessAuthCheck),
 			slog.Int("core.interval", settings.Core.Interval),
 			slog.String("core.podselector.namespace", settings.Core.PodSelector.Namespace),
 			slog.String("core.podselector.app", settings.Core.PodSelector.App),
