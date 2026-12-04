@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -524,5 +526,104 @@ func TestWaitForProxySQLStopsOnContextCancel(t *testing.T) {
 
 	if !errors.Is(err, ErrProxySQLUnreachable) {
 		t.Errorf("error should wrap ErrProxySQLUnreachable, got: %v", err)
+	}
+}
+
+func TestClearShutdownDrainFile(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		contents  *string // nil means no file
+		wantExist bool
+	}{
+		{name: "agent shutdown marker is removed", contents: new(shutdownDrainMarker), wantExist: false},
+		{name: "operator-created empty file is kept", contents: new(""), wantExist: true},
+		{name: "file with other contents is kept", contents: new("maintenance\n"), wantExist: true},
+		{name: "missing file is a no-op", contents: nil, wantExist: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "draining")
+
+			if tt.contents != nil {
+				if err := os.WriteFile(path, []byte(*tt.contents), 0o600); err != nil {
+					t.Fatalf("failed to write drain file: %v", err)
+				}
+			}
+
+			clearShutdownDrainFile(path)
+
+			_, err := os.Stat(path)
+			if exists := err == nil; exists != tt.wantExist {
+				t.Errorf("drain file exists = %v, want %v", exists, tt.wantExist)
+			}
+		})
+	}
+}
+
+func TestStartDrainingFileIsClearedOnRestart(t *testing.T) {
+	t.Parallel()
+
+	cfg := newTestConfig()
+	cfg.Shutdown.DrainingFile = filepath.Join(t.TempDir(), "draining")
+
+	proxy := &ProxySQL{settings: cfg, shutdownPhase: PhaseRunning}
+
+	if err := proxy.startDraining(); err != nil {
+		t.Fatalf("startDraining() returned error: %v", err)
+	}
+
+	if !proxy.probeDraining() {
+		t.Fatal("probeDraining() = false after startDraining(), want true")
+	}
+
+	clearShutdownDrainFile(cfg.Shutdown.DrainingFile)
+
+	if proxy.probeDraining() {
+		t.Error("probeDraining() = true after a restart cleared the drain file, want false")
+	}
+}
+
+func TestStoppedChannel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		phases     []ShutdownPhase
+		wantClosed bool
+	}{
+		{name: "open while running", phases: nil, wantClosed: false},
+		{name: "open while draining", phases: []ShutdownPhase{PhaseDraining}, wantClosed: false},
+		{name: "open while stopping", phases: []ShutdownPhase{PhaseDraining, PhaseStopping}, wantClosed: false},
+		{name: "closed once stopped", phases: []ShutdownPhase{PhaseDraining, PhaseStopping, PhaseStopped}, wantClosed: true},
+		{name: "repeated stopped does not panic", phases: []ShutdownPhase{PhaseStopped, PhaseStopped}, wantClosed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			proxy := &ProxySQL{settings: newTestConfig(), shutdownPhase: PhaseRunning}
+			stopped := proxy.Stopped()
+
+			for _, phase := range tt.phases {
+				proxy.setShutdownPhase(phase)
+			}
+
+			select {
+			case <-stopped:
+				if !tt.wantClosed {
+					t.Error("Stopped() closed, want open")
+				}
+			default:
+				if tt.wantClosed {
+					t.Error("Stopped() open, want closed")
+				}
+			}
+		})
 	}
 }

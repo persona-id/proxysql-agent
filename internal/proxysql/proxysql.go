@@ -50,6 +50,7 @@ type ProxySQL struct {
 	shutdownOnce      sync.Once
 	shutdownPhase     ShutdownPhase
 	shutdownMu        sync.RWMutex
+	stopped           chan struct{} // closed on PhaseStopped; guarded by shutdownMu
 	httpServers       []*http.Server
 	retryDelay        time.Duration  // delay between podAdded retries; defaults to podAddedRetryDelay
 	drainTickInterval time.Duration  // interval for drain polling; 0 means use 2s default
@@ -77,6 +78,8 @@ func (p *ProxySQL) New(configs *configuration.Config) (*ProxySQL, error) {
 	}
 
 	slog.Info("Connected to ProxySQL admin", slog.String("Host", address))
+
+	clearShutdownDrainFile(settings.Shutdown.DrainingFile)
 
 	return &ProxySQL{
 		clientset:     nil,
@@ -247,6 +250,16 @@ func (p *ProxySQL) IsShuttingDown() bool {
 	return p.shutdownPhase != PhaseRunning
 }
 
+// Stopped returns a channel that is closed once graceful shutdown has finished and the
+// admin connection is closed. The agent cannot serve probes after that point, so the
+// caller should exit and let the kubelet start a fresh agent.
+func (p *ProxySQL) Stopped() <-chan struct{} {
+	p.shutdownMu.Lock()
+	defer p.shutdownMu.Unlock()
+
+	return p.stoppedChanLocked()
+}
+
 // SetHTTPServers sets the HTTP server references for graceful shutdown.
 func (p *ProxySQL) SetHTTPServers(servers ...*http.Server) {
 	p.shutdownMu.Lock()
@@ -283,6 +296,14 @@ func (p *ProxySQL) shutdownHTTPServer() {
 	}
 }
 
+func (p *ProxySQL) stoppedChanLocked() chan struct{} {
+	if p.stopped == nil {
+		p.stopped = make(chan struct{})
+	}
+
+	return p.stopped
+}
+
 // setShutdownPhase updates the shutdown phase with logging.
 func (p *ProxySQL) setShutdownPhase(phase ShutdownPhase) {
 	p.shutdownMu.Lock()
@@ -290,6 +311,10 @@ func (p *ProxySQL) setShutdownPhase(phase ShutdownPhase) {
 
 	oldPhase := p.shutdownPhase
 	p.shutdownPhase = phase
+
+	if phase == PhaseStopped && oldPhase != PhaseStopped {
+		close(p.stoppedChanLocked())
+	}
 
 	if oldPhase != phase {
 		slog.Info("shutdown phase changed",
@@ -318,22 +343,54 @@ func (p *ProxySQL) probeDraining() bool {
 	}
 }
 
+// shutdownDrainMarker is written into the drain file by startDraining. It tells a drain
+// file left by the agent's own shutdown apart from an empty one an operator created to
+// hold the pod out of rotation.
+const shutdownDrainMarker = "proxysql-agent graceful shutdown\n"
+
+const drainFileMode = 0o600
+
 // startDraining creates the drain file to signal that the pod is draining.
 func (p *ProxySQL) startDraining() error {
 	p.setShutdownPhase(PhaseDraining)
 
 	drainFile := p.settings.Shutdown.DrainingFile
 
-	f, err := os.Create(drainFile)
+	err := os.WriteFile(drainFile, []byte(shutdownDrainMarker), drainFileMode)
 	if err != nil {
 		return fmt.Errorf("failed to create drain file %s: %w", drainFile, err)
 	}
 
-	f.Close()
-
 	slog.Info("created drain file", slog.String("path", drainFile))
 
 	return nil
+}
+
+// clearShutdownDrainFile removes a drain file left by an earlier agent's shutdown. The
+// drain file lives on a volume that outlives container restarts, and a preStop hook run
+// for a liveness-triggered restart drains the agent without the pod going away; keeping
+// that file would hold readiness at 503 for the life of the pod.
+func clearShutdownDrainFile(path string) {
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Error("failed to read drain file", slog.String("path", path), slog.Any("error", err))
+		}
+
+		return
+	}
+
+	if string(contents) != shutdownDrainMarker {
+		return
+	}
+
+	if err := os.Remove(path); err != nil {
+		slog.Error("failed to remove drain file left by a previous shutdown", slog.String("path", path), slog.Any("error", err))
+
+		return
+	}
+
+	slog.Info("removed drain file left by a previous shutdown", slog.String("path", path))
 }
 
 func (p *ProxySQL) probeBackends(ctx context.Context) (int /* backends total */, int /* backends online */, int /* backends shunned */, error) {
