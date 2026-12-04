@@ -1,13 +1,19 @@
 package restapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/persona-id/proxysql-agent/internal/configuration"
 	"github.com/persona-id/proxysql-agent/internal/proxysql"
+
+	"gopkg.in/DATA-DOG/go-sqlmock.v2"
 )
 
 // Since we can't easily mock the concrete ProxySQL type, we'll test what we can
@@ -456,5 +462,262 @@ func TestShutdownServerRoutes(t *testing.T) {
 				t.Errorf("%s %s = %d, want %d", tt.method, tt.path, w.Code, tt.wantCode)
 			}
 		})
+	}
+}
+
+func TestReadinessAndLivenessAuthGuard(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		path               string
+		runMode            string
+		readinessAuthCheck bool
+		draining           bool
+		setupMock          func(mock sqlmock.Sqlmock)
+		wantCode           int
+		wantProbe          string
+		wantStatus         string
+		wantMessage        string
+		wantAuth           *proxysql.AuthProbeResult
+		forbidInBody       string
+	}{
+		{
+			name:               "satellite readiness passes with active frontend users",
+			path:               "/healthz/ready",
+			runMode:            "satellite",
+			readinessAuthCheck: true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(5))
+				mock.ExpectQuery("FROM runtime_mysql_users WHERE active = 1 AND frontend = 1").
+					WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+			},
+			wantCode:    http.StatusOK,
+			wantProbe:   "readiness",
+			wantStatus:  "ok",
+			wantMessage: "all backends online",
+			wantAuth: &proxysql.AuthProbeResult{
+				Ready:               true,
+				ActiveFrontendUsers: 3,
+			},
+		},
+		{
+			name:               "satellite readiness returns 503 with zero active frontend users",
+			path:               "/healthz/ready",
+			runMode:            "satellite",
+			readinessAuthCheck: true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(0))
+				mock.ExpectQuery("FROM runtime_mysql_users WHERE active = 1 AND frontend = 1").
+					WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+			},
+			wantCode:    http.StatusServiceUnavailable,
+			wantProbe:   "readiness",
+			wantStatus:  "not_ready",
+			wantMessage: "no active frontend mysql users",
+			wantAuth: &proxysql.AuthProbeResult{
+				Ready:               false,
+				ActiveFrontendUsers: 0,
+				Reason:              "no_active_frontend_users",
+			},
+		},
+		{
+			name:               "satellite readiness fails closed without raw error on admin query error",
+			path:               "/healthz/ready",
+			runMode:            "satellite",
+			readinessAuthCheck: true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(1))
+				mock.ExpectQuery("FROM runtime_mysql_users WHERE active = 1 AND frontend = 1").
+					WillReturnError(proxysql.ErrDatabase)
+			},
+			wantCode:    http.StatusServiceUnavailable,
+			wantProbe:   "readiness",
+			wantStatus:  "not_ready",
+			wantMessage: "unable to verify frontend mysql users",
+			wantAuth: &proxysql.AuthProbeResult{
+				Ready:               false,
+				ActiveFrontendUsers: 0,
+				Reason:              "admin_query_failed",
+			},
+			forbidInBody: proxysql.ErrDatabase.Error(),
+		},
+		{
+			name:               "satellite readiness skips auth check when disabled",
+			path:               "/healthz/ready",
+			runMode:            "satellite",
+			readinessAuthCheck: false,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(1))
+			},
+			wantCode:    http.StatusOK,
+			wantProbe:   "readiness",
+			wantStatus:  "ok",
+			wantMessage: "all backends online",
+			wantAuth:    nil,
+		},
+		{
+			name:               "core readiness skips auth check even when enabled",
+			path:               "/healthz/ready",
+			runMode:            "core",
+			readinessAuthCheck: true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(1))
+			},
+			wantCode:    http.StatusOK,
+			wantProbe:   "readiness",
+			wantStatus:  "ok",
+			wantMessage: "all backends online",
+			wantAuth:    nil,
+		},
+		{
+			name:               "satellite readiness preserves draining precedence",
+			path:               "/healthz/ready",
+			runMode:            "satellite",
+			readinessAuthCheck: true,
+			draining:           true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(1))
+				mock.ExpectQuery("FROM runtime_mysql_users WHERE active = 1 AND frontend = 1").
+					WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+			},
+			wantCode:    http.StatusServiceUnavailable,
+			wantProbe:   "readiness",
+			wantStatus:  "draining",
+			wantMessage: "draining traffic",
+			wantAuth: &proxysql.AuthProbeResult{
+				Ready:               false,
+				ActiveFrontendUsers: 0,
+				Reason:              "no_active_frontend_users",
+			},
+		},
+		{
+			name:               "satellite liveness skips auth check and stays 200",
+			path:               "/healthz/live",
+			runMode:            "satellite",
+			readinessAuthCheck: true,
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("FROM runtime_mysql_servers").
+					WillReturnRows(sqlmock.NewRows([]string{"total", "online", "shunned"}).AddRow(2, 2, 0))
+				mock.ExpectQuery("FROM mysql_connections").
+					WillReturnRows(sqlmock.NewRows([]string{"Client_Connections_connected"}).AddRow(1))
+			},
+			wantCode:    http.StatusOK,
+			wantProbe:   "liveness",
+			wantStatus:  "ok",
+			wantMessage: "all backends online",
+			wantAuth:    nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("Error creating mock database: %v", err)
+			}
+			defer db.Close()
+
+			cfg := newShutdownTestConfig()
+			cfg.RunMode = tt.runMode
+			cfg.Satellite.ReadinessAuthCheck = tt.readinessAuthCheck
+			cfg.Shutdown.DrainingFile = filepath.Join(t.TempDir(), "draining")
+
+			if tt.draining {
+				if writeErr := os.WriteFile(cfg.Shutdown.DrainingFile, nil, 0o600); writeErr != nil {
+					t.Fatalf("Failed to create draining file: %v", writeErr)
+				}
+			}
+
+			tt.setupMock(mock)
+
+			psql := proxysql.NewWithDB(db, cfg)
+			server := StartAPI(psql, cfg)
+
+			t.Cleanup(func() {
+				server.Close()
+			})
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.path, nil)
+			w := httptest.NewRecorder()
+
+			server.Handler.ServeHTTP(w, req)
+
+			if w.Code != tt.wantCode {
+				t.Fatalf("GET %s status = %d, want %d (body: %s)", tt.path, w.Code, tt.wantCode, w.Body.String())
+			}
+
+			if tt.forbidInBody != "" && strings.Contains(w.Body.String(), tt.forbidInBody) {
+				t.Errorf("GET %s body leaked raw error %q: %s", tt.path, tt.forbidInBody, w.Body.String())
+			}
+
+			assertProbeHTTPBody(t, w.Body.Bytes(), tt.wantProbe, tt.wantStatus, tt.wantMessage, tt.wantAuth)
+
+			if mockErr := mock.ExpectationsWereMet(); mockErr != nil {
+				t.Errorf("SQL expectations not met: %v", mockErr)
+			}
+		})
+	}
+}
+
+func assertProbeHTTPBody(
+	t *testing.T,
+	body []byte,
+	wantProbe, wantStatus, wantMessage string,
+	wantAuth *proxysql.AuthProbeResult,
+) {
+	t.Helper()
+
+	var got proxysql.ProbeResult
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("failed to unmarshal response JSON %q: %v", string(body), err)
+	}
+
+	if got.Probe != wantProbe {
+		t.Errorf("probe = %q, want %q", got.Probe, wantProbe)
+	}
+
+	if got.Status != wantStatus {
+		t.Errorf("status = %q, want %q", got.Status, wantStatus)
+	}
+
+	if got.Message != wantMessage {
+		t.Errorf("message = %q, want %q", got.Message, wantMessage)
+	}
+
+	if wantAuth == nil {
+		if got.Auth != nil {
+			t.Errorf("auth = %+v, want nil", got.Auth)
+		}
+
+		return
+	}
+
+	if got.Auth == nil {
+		t.Fatalf("auth = nil, want %+v", wantAuth)
+	}
+
+	if *got.Auth != *wantAuth {
+		t.Errorf("auth = %+v, want %+v", *got.Auth, *wantAuth)
 	}
 }

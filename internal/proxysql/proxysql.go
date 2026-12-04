@@ -57,6 +57,21 @@ type ProxySQL struct {
 	podWg             sync.WaitGroup // tracks in-flight podAdded goroutines for clean shutdown
 }
 
+// NewWithDB constructs a ProxySQL instance backed by an existing database connection.
+func NewWithDB(conn *sql.DB, settings *configuration.Config) *ProxySQL {
+	return &ProxySQL{
+		clientset:     nil,
+		conn:          conn,
+		settings:      settings,
+		shutdownOnce:  sync.Once{},
+		shutdownPhase: PhaseRunning,
+		shutdownMu:    sync.RWMutex{},
+		httpServers:   nil,
+		retryDelay:    podAddedRetryDelay,
+		podWg:         sync.WaitGroup{},
+	}
+}
+
 func (p *ProxySQL) New(configs *configuration.Config) (*ProxySQL, error) {
 	settings := configs
 	address := settings.ProxySQL.Address
@@ -81,17 +96,7 @@ func (p *ProxySQL) New(configs *configuration.Config) (*ProxySQL, error) {
 
 	clearShutdownDrainFile(settings.Shutdown.DrainingFile)
 
-	return &ProxySQL{
-		clientset:     nil,
-		conn:          conn,
-		settings:      settings,
-		shutdownOnce:  sync.Once{},
-		shutdownPhase: PhaseRunning,
-		shutdownMu:    sync.RWMutex{},
-		httpServers:   nil,
-		retryDelay:    podAddedRetryDelay,
-		podWg:         sync.WaitGroup{},
-	}, nil
+	return NewWithDB(conn, settings), nil
 }
 
 // connectRetryInterval is the delay between attempts at the initial admin connection.
@@ -153,48 +158,35 @@ func (p *ProxySQL) Ping(ctx context.Context) error {
 
 // k8s probes
 
+// AuthProbeResult reports the satellite frontend-user readiness check.
+type AuthProbeResult struct {
+	Ready               bool   `json:"ready"`
+	ActiveFrontendUsers int    `json:"active_frontend_users"`
+	Reason              string `json:"reason,omitempty"`
+}
+
 type ProbeResult struct {
 	Backends *struct {
 		Online  int `json:"online,omitempty"`
 		Shunned int `json:"shunned,omitempty"`
 		Total   int `json:"total,omitempty"`
 	} `json:"backends,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Message  string `json:"message,omitempty"`
-	Probe    string `json:"probe,omitempty"`
-	Clients  int    `json:"clients,omitempty"`
-	Draining bool   `json:"draining,omitempty"`
+	Auth     *AuthProbeResult `json:"auth,omitempty"`
+	Status   string           `json:"status,omitempty"`
+	Message  string           `json:"message,omitempty"`
+	Probe    string           `json:"probe,omitempty"`
+	Clients  int              `json:"clients,omitempty"`
+	Draining bool             `json:"draining,omitempty"`
 }
 
 func (p *ProxySQL) RunProbes(ctx context.Context) (ProbeResult, error) {
-	total, online, shunned, err := p.probeBackends(ctx)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("failed to probe backends: %w", err)
-	}
+	return p.runProbes(ctx, false)
+}
 
-	clients, err := p.ProbeClients(ctx)
-	if err != nil {
-		return ProbeResult{}, fmt.Errorf("failed to probe clients: %w", err)
-	}
-
-	results := ProbeResult{
-		Clients:  clients,
-		Draining: p.probeDraining(),
-		Probe:    "",
-		Status:   "",
-		Message:  "",
-		Backends: &struct {
-			Online  int `json:"online,omitempty"`
-			Shunned int `json:"shunned,omitempty"`
-			Total   int `json:"total,omitempty"`
-		}{
-			Online:  online,
-			Shunned: shunned,
-			Total:   total,
-		},
-	}
-
-	return processResults(results), nil
+// RunReadinessProbes runs the standard health probes plus, on satellites with
+// satellite.readiness_auth_check enabled, the local active frontend-user check.
+func (p *ProxySQL) RunReadinessProbes(ctx context.Context) (ProbeResult, error) {
+	return p.runProbes(ctx, p.shouldCheckSatelliteAuth())
 }
 
 // Process the ProbeResult and set values for use in the json message the API returns.
@@ -203,6 +195,14 @@ func processResults(results ProbeResult) ProbeResult {
 	case results.Draining:
 		results.Status = "draining"
 		results.Message = "draining traffic"
+
+	case results.Auth != nil && !results.Auth.Ready:
+		results.Status = "not_ready"
+		if results.Auth.Reason == authReasonNoActiveFrontendUsers {
+			results.Message = "no active frontend mysql users"
+		} else {
+			results.Message = "unable to verify frontend mysql users"
+		}
 
 	case results.Backends.Online == 0:
 		results.Status = "ok"
@@ -268,6 +268,41 @@ func (p *ProxySQL) SetHTTPServers(servers ...*http.Server) {
 	p.httpServers = servers
 }
 
+func (p *ProxySQL) runProbes(ctx context.Context, checkAuth bool) (ProbeResult, error) {
+	total, online, shunned, err := p.probeBackends(ctx)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("failed to probe backends: %w", err)
+	}
+
+	clients, err := p.ProbeClients(ctx)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("failed to probe clients: %w", err)
+	}
+
+	results := ProbeResult{
+		Clients:  clients,
+		Draining: p.probeDraining(),
+		Probe:    "",
+		Status:   "",
+		Message:  "",
+		Backends: &struct {
+			Online  int `json:"online,omitempty"`
+			Shunned int `json:"shunned,omitempty"`
+			Total   int `json:"total,omitempty"`
+		}{
+			Online:  online,
+			Shunned: shunned,
+			Total:   total,
+		},
+	}
+
+	if checkAuth {
+		results.Auth = p.probeSatelliteAuth(ctx)
+	}
+
+	return processResults(results), nil
+}
+
 // shutdownHTTPServer gracefully stops the HTTP servers, if any are set.
 // It must be called from outside any active HTTP handler to avoid deadlocking:
 // httpServer.Shutdown waits for in-flight requests to complete, so calling it
@@ -327,6 +362,10 @@ func (p *ProxySQL) setShutdownPhase(phase ShutdownPhase) {
 // probeDraining checks if the draining file exists, indicating that the pod is in maintenance mode
 // or draining traffic for a shutdown, and should return unhealthy.
 func (p *ProxySQL) probeDraining() bool {
+	if p.settings == nil {
+		return false
+	}
+
 	filename := p.settings.Shutdown.DrainingFile
 
 	_, err := os.Stat(filename)

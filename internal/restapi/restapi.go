@@ -177,7 +177,7 @@ func readinessHandler(psql *proxysql.ProxySQL, settings *configuration.Config) h
 			return
 		}
 
-		results, err := psql.RunProbes(r.Context())
+		results, err := psql.RunReadinessProbes(r.Context())
 		if err != nil {
 			slog.Error("Error in probes()", slog.Any("err", err))
 
@@ -199,8 +199,9 @@ func readinessHandler(psql *proxysql.ProxySQL, settings *configuration.Config) h
 			return
 		}
 
-		// Readiness should only pass when all backends are healthy. If backends
-		// are offline or draining, stop sending traffic to this pod.
+		// Readiness passes only when the probe status is ok (not draining and, on
+		// satellites with satellite.readiness_auth_check enabled, active frontend
+		// MySQL users are loaded).
 		if results.Status == "ok" {
 			w.WriteHeader(http.StatusOK)
 		} else {

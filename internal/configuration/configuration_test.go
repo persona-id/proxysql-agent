@@ -32,6 +32,7 @@ core:
     component: test-component
 satellite:
   interval: 60
+  readiness_auth_check: false
 shutdown:
   pause_delay: 23
 `)
@@ -181,6 +182,7 @@ func TestDefaults(t *testing.T) {
 		{"Core.PodSelector.App", "proxysql", config.Core.PodSelector.App},
 		{"Core.PodSelector.Component", "core", config.Core.PodSelector.Component},
 		{"Satellite.Interval", 10, config.Satellite.Interval},
+		{"Satellite.ReadinessAuthCheck", true, config.Satellite.ReadinessAuthCheck},
 		{"Shutdown.PauseDelay", 0, config.Shutdown.PauseDelay},
 	}
 
@@ -247,6 +249,7 @@ func TestConfigFile(t *testing.T) {
 		{"Core.PodSelector.App", "test-application", config.Core.PodSelector.App},
 		{"Core.PodSelector.Component", "test-component", config.Core.PodSelector.Component},
 		{"Satellite.Interval", 60, config.Satellite.Interval},
+		{"Satellite.ReadinessAuthCheck", false, config.Satellite.ReadinessAuthCheck},
 		{"Shutdown.PauseDelay", 23, config.Shutdown.PauseDelay},
 	}
 
@@ -262,20 +265,21 @@ func TestConfigFile(t *testing.T) {
 func TestEnvironment(t *testing.T) {
 	// Set up environment variables
 	envVars := map[string]string{
-		"AGENT_START_DELAY":                "500",
-		"AGENT_LOG_LEVEL":                  "env-WARN",
-		"AGENT_LOG_FORMAT":                 "env-text",
-		"AGENT_LOG_SOURCE":                 "true",
-		"AGENT_LOG_PROBES":                 "true",
-		"AGENT_RUN_MODE":                   "satellite",
-		"AGENT_PROXYSQL_ADDRESS":           "env-proxysql:6666",
-		"AGENT_PROXYSQL_USERNAME":          "env-proxysql-user",
-		"AGENT_PROXYSQL_PASSWORD":          "env-proxysql-password",
-		"AGENT_CORE_PODSELECTOR_NAMESPACE": "env-proxysql-blue",
-		"AGENT_CORE_PODSELECTOR_APP":       "env-proxysql-blue",
-		"AGENT_CORE_PODSELECTOR_COMPONENT": "env-proxysql-core",
-		"AGENT_SATELLITE_INTERVAL":         "60",
-		"AGENT_SHUTDOWN_PAUSE_DELAY":       "22",
+		"AGENT_START_DELAY":                    "500",
+		"AGENT_LOG_LEVEL":                      "env-WARN",
+		"AGENT_LOG_FORMAT":                     "env-text",
+		"AGENT_LOG_SOURCE":                     "true",
+		"AGENT_LOG_PROBES":                     "true",
+		"AGENT_RUN_MODE":                       "satellite",
+		"AGENT_PROXYSQL_ADDRESS":               "env-proxysql:6666",
+		"AGENT_PROXYSQL_USERNAME":              "env-proxysql-user",
+		"AGENT_PROXYSQL_PASSWORD":              "env-proxysql-password",
+		"AGENT_CORE_PODSELECTOR_NAMESPACE":     "env-proxysql-blue",
+		"AGENT_CORE_PODSELECTOR_APP":           "env-proxysql-blue",
+		"AGENT_CORE_PODSELECTOR_COMPONENT":     "env-proxysql-core",
+		"AGENT_SATELLITE_INTERVAL":             "60",
+		"AGENT_SATELLITE_READINESS_AUTH_CHECK": "false",
+		"AGENT_SHUTDOWN_PAUSE_DELAY":           "22",
 	}
 
 	// Set each environment variable
@@ -314,6 +318,7 @@ func TestEnvironment(t *testing.T) {
 		{"Core.PodSelector.App", "env-proxysql-blue", config.Core.PodSelector.App},
 		{"Core.PodSelector.Component", "env-proxysql-core", config.Core.PodSelector.Component},
 		{"Satellite.Interval", 60, config.Satellite.Interval},
+		{"Satellite.ReadinessAuthCheck", false, config.Satellite.ReadinessAuthCheck},
 		{"Shutdown.PauseDelay", 22, config.Shutdown.PauseDelay},
 	}
 
@@ -343,6 +348,7 @@ func TestFlags(t *testing.T) {
 		"--core.podselector.app=proxysql-green",
 		"--core.podselector.component=notcore",
 		"--satellite.interval=5533",
+		"--satellite.readiness_auth_check=false",
 		"--shutdown.drain_check_error_msg=going away",
 		"--shutdown.drain_check_rule_id=4",
 		"--shutdown.drain_timeout=45",
@@ -382,6 +388,7 @@ func TestFlags(t *testing.T) {
 		{"Core.PodSelector.App", "proxysql-green", config.Core.PodSelector.App},
 		{"Core.PodSelector.Component", "notcore", config.Core.PodSelector.Component},
 		{"Satellite.Interval", 5533, config.Satellite.Interval},
+		{"Satellite.ReadinessAuthCheck", false, config.Satellite.ReadinessAuthCheck},
 		{"Shutdown.DrainCheckErrorMsg", "going away", config.Shutdown.DrainCheckErrorMsg},
 		{"Shutdown.DrainCheckRuleID", 4, config.Shutdown.DrainCheckRuleID},
 		{"Shutdown.DrainingFile", "/tmp/test-draining", config.Shutdown.DrainingFile},
@@ -452,6 +459,22 @@ func TestPrecedence(t *testing.T) {
 			checkField:     "StartDelay",
 			expectedValue:  30,
 			fieldExtractor: func(c *Config) any { return c.StartDelay },
+		},
+		{
+			name:           "env true overwrites config file false for readiness_auth_check",
+			envVars:        map[string]string{"AGENT_SATELLITE_READINESS_AUTH_CHECK": "true"},
+			cmdArgs:        []string{"cmd"},
+			checkField:     "Satellite.ReadinessAuthCheck",
+			expectedValue:  true,
+			fieldExtractor: func(c *Config) any { return c.Satellite.ReadinessAuthCheck },
+		},
+		{
+			name:           "flag false overwrites env true for readiness_auth_check",
+			envVars:        map[string]string{"AGENT_SATELLITE_READINESS_AUTH_CHECK": "true"},
+			cmdArgs:        []string{"cmd", "--satellite.readiness_auth_check=false"},
+			checkField:     "Satellite.ReadinessAuthCheck",
+			expectedValue:  false,
+			fieldExtractor: func(c *Config) any { return c.Satellite.ReadinessAuthCheck },
 		},
 	}
 
@@ -797,9 +820,11 @@ func TestLogDebugInfo(t *testing.T) {
 			Interval: 10,
 		},
 		Satellite: struct {
-			Interval int `mapstructure:"interval"`
+			Interval           int  `mapstructure:"interval"`
+			ReadinessAuthCheck bool `mapstructure:"readiness_auth_check"`
 		}{
-			Interval: 15,
+			Interval:           15,
+			ReadinessAuthCheck: true,
 		},
 		API: struct {
 			Port            int    `mapstructure:"port"`

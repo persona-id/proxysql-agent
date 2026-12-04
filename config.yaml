@@ -60,6 +60,10 @@ core:
 satellite:
   # The number of seconds to pause in the loop; defaults to 10
   interval: 10
+  # Require at least one active frontend user in runtime_mysql_users for /healthz/ready.
+  # Prevents unsynced satellites from serving traffic and failing client auth. Ignored in
+  # core mode and on /healthz/live. Defaults to true.
+  readiness_auth_check: true
 
 # HTTP API configuration
 api:
