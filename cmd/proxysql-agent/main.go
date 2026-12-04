@@ -61,6 +61,19 @@ func main() {
 		}
 	}()
 
+	// A preStop hook also runs when the kubelet restarts only the proxysql container (a
+	// failed liveness or startup probe), not just on pod deletion. The agent cannot serve
+	// probes once its shutdown closes the admin connection, so it exits and the kubelet
+	// starts a fresh one instead of failing the new proxysql's probes forever.
+	go func() {
+		select {
+		case <-psql.Stopped():
+			slog.Info("graceful shutdown finished, exiting")
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	// run the process in either core or satellite mode; each of these is a for {} loop,
 	// so it will block the process from exiting
 	switch settings.RunMode {
